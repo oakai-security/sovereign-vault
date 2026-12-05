@@ -571,6 +571,8 @@ fn authenticate_caller(
         && !raw_tok.starts_with("sv_admin_")
         && raw_tok.split('.').count() == 3
     {
+        // Check rate limit BEFORE acquiring SQLite lock or running RSA/ECDSA verification (HIGH-10).
+        state.check_token_rate_limit_ip(peer_ip)?;
         let bindings = {
             let db = active
                 .storage
@@ -864,13 +866,11 @@ async fn unseal_handler(
     }
 
     if state.active.read().await.is_some() {
-        state.record_auth_failure_ip(peer_ip);
         return Err(api_err(StatusCode::CONFLICT, "Vault is already unsealed"));
     }
 
     let mut active_guard = state.active.write().await;
     if active_guard.is_some() {
-        state.record_auth_failure_ip(peer_ip);
         return Err(api_err(StatusCode::CONFLICT, "Vault is already unsealed"));
     }
 
