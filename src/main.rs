@@ -466,6 +466,15 @@ enum SecretCommands {
 /// Refuses transmitting unseal keys, tokens, or secrets over remote cleartext `http://` unless `VAULT_ALLOW_INSECURE_HTTP=true`.
 fn validate_transport_url(raw_url: &str) -> Result<String, String> {
     let trimmed = raw_url.trim().trim_end_matches('/');
+    // Reject userinfo ('@'), whitespace, control chars, or fragments to prevent host-parser bypasses (MED-07).
+    if trimmed.contains('@')
+        || trimmed.contains('#')
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(format!(
+            "Refusing unsafe URL '{trimmed}' containing userinfo, whitespace, or control characters"
+        ));
+    }
     if trimmed.starts_with("https://") {
         return Ok(trimmed.to_string());
     }
@@ -552,7 +561,8 @@ fn build_http_client(
     ca_cert: Option<&PathBuf>,
     timeout: Option<Duration>,
 ) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder();
+    // Disable automatic redirects so X-Vault-Token / unseal bodies are never leaked cross-origin (MED-07).
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     if insecure {
         builder = builder.danger_accept_invalid_certs(true);
     }

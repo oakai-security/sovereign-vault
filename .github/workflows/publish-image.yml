@@ -13,17 +13,19 @@ on:
         required: false
         default: 'latest'
 
-permissions:
-  contents: read
-  packages: write
-
 jobs:
   build-and-push:
     name: Build & Publish Image (amd64 + arm64)
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up QEMU (for multi-platform ARM64 builds)
         uses: docker/setup-qemu-action@v3

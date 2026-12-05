@@ -567,6 +567,10 @@ pub fn is_disallowed_oidc_ip(ip: IpAddr, allow_loopback: bool, allow_private: bo
             if v6.is_loopback() {
                 return !allow_loopback;
             }
+            // Unconditionally block AWS IPv6 IMDS (fd00:ec2::254) even when allow_private=true (MED-08).
+            if v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
+                return true;
+            }
             // Unique Local Addresses (fc00::/7)
             if (seg0 & 0xfe00) == 0xfc00 {
                 return !allow_private;
@@ -777,11 +781,11 @@ pub fn normalize_issuer(iss: &str) -> String {
     iss.trim().trim_end_matches('/').to_string()
 }
 
-/// Validate a subject/claim string against a binding pattern with full backtracking (`SV-AUD-06`).
-/// Interior wildcards immediately followed by `:` (`*:`) do not match across `:` hierarchy delimiters,
-/// preventing cross-field claim injection while trailing `*` continues to match arbitrary suffixes.
+/// Validate a subject/claim string against a binding pattern in O(|v| * |p|) DP time (HIGH-09 / MED-08).
+/// Eliminates exponential backtracking ReDoS and prevents any non-trailing wildcard preceding a `:`
+/// anywhere later in the pattern from matching across `:` hierarchy delimiters.
 pub fn claim_matches_pattern(value: &str, pattern: &str) -> bool {
-    if value.is_empty() || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if value.is_empty() || value.len() > 512 || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return false;
     }
     if pattern == "*" {
@@ -791,37 +795,45 @@ pub fn claim_matches_pattern(value: &str, pattern: &str) -> bool {
         return value == pattern;
     }
 
-    fn match_bytes(v: &[u8], p: &[u8]) -> bool {
-        if p.is_empty() {
-            return v.is_empty();
-        }
-        if p[0] == b'*' {
-            let mut next_p = 1usize;
-            while next_p < p.len() && p[next_p] == b'*' {
-                next_p += 1;
-            }
-            if next_p == p.len() {
-                return true;
-            }
-            // If this wildcard is immediately followed by ':', forbid matching across ':'
-            let stop_on_colon = p[next_p] == b':';
-            for i in 0..=v.len() {
-                if stop_on_colon && i > 0 && v[i - 1] == b':' {
-                    break;
-                }
-                if match_bytes(&v[i..], &p[next_p..]) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if !v.is_empty() && p[0] == v[0] {
-            return match_bytes(&v[1..], &p[1..]);
-        }
-        false
+    let v = value.as_bytes();
+    let p = pattern.as_bytes();
+    let n = v.len();
+    let m = p.len();
+
+    // Precompute whether each pattern index has a ':' anywhere after it.
+    let mut has_later_colon = vec![false; m + 1];
+    for j in (0..m).rev() {
+        has_later_colon[j] = has_later_colon[j + 1] || p[j] == b':';
     }
 
-    match_bytes(value.as_bytes(), pattern.as_bytes())
+    // DP table: dp[j] = whether v[..i] matches p[..j]
+    let mut prev = vec![false; m + 1];
+    prev[0] = true;
+    for j in 1..=m {
+        if p[j - 1] == b'*' {
+            prev[j] = prev[j - 1];
+        } else {
+            break;
+        }
+    }
+
+    for i in 1..=n {
+        let mut curr = vec![false; m + 1];
+        for j in 1..=m {
+            if p[j - 1] == b'*' {
+                // '*' matches zero chars (curr[j - 1]) OR one more char (prev[j])
+                // unless a ':' appears later in the pattern and v[i - 1] is ':'.
+                let stop_on_colon = has_later_colon[j];
+                let can_consume = !(stop_on_colon && v[i - 1] == b':');
+                curr[j] = curr[j - 1] || (can_consume && prev[j]);
+            } else if p[j - 1] == v[i - 1] {
+                curr[j] = prev[j - 1];
+            }
+        }
+        prev = curr;
+    }
+
+    prev[m]
 }
 
 /// Validate OIDC binding configuration fields (including `issuer` and `jwks_uri` SSRF checks)
